@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sebdraven/mcp-lookyloo/internal/lookyloo"
 	"github.com/sebdraven/mcp-lookyloo/internal/mcptools"
+	"github.com/sebdraven/mcp-lookyloo/internal/monitoring"
 )
 
 var version = "dev"
@@ -30,9 +31,10 @@ func main() {
 		urlInfo  = flag.String("url-info", "", "print the captures in which this URL was seen and exit")
 		submit   = flag.String("submit", "", "submit one URL (listing off), print its UUID and exit")
 		wait     = flag.Bool("wait", false, "with -submit, wait for the capture to finish")
-		readOnly = flag.Bool("read-only", false, "register only the read tools (no lk_submit, lk_trigger_modules)")
+		readOnly = flag.Bool("read-only", false, "register only the read tools (no lk_submit, lk_trigger_modules, lk_mon_monitor, lk_mon_update, lk_mon_start, lk_mon_stop)")
 		push     = flag.Bool("allow-push", false, "also register the tools with effects outside the instance: email report, MISP push, capture upload")
 		admin    = flag.Bool("allow-admin", false, "also register the administration tools, lk_admin_remove included")
+		monFlag  = flag.String("monitoring-url", "", "Lookyloo Monitoring URL; without it no lk_mon_* tool is registered (default: $"+monitoring.EnvURL+")")
 		addr     = flag.String("http", "", "serve streamable HTTP on this address instead of stdio; no authentication, bind to 127.0.0.1 (e.g. 127.0.0.1:8080)")
 		showVer  = flag.Bool("version", false, "print the version and exit")
 	)
@@ -44,6 +46,10 @@ func main() {
 	}
 
 	u, err := instanceURL(*baseURL)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	monURL, err := monitoringURL(*monFlag)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -102,6 +108,11 @@ func main() {
 		return
 	}
 
+	var mon *monitoring.Client
+	if monURL != "" {
+		mon = monitoring.New(monURL, monitoring.WithVersion(version))
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "lookyloo",
 		Version: version,
@@ -112,6 +123,7 @@ func main() {
 		ReadOnly:   *readOnly,
 		AllowPush:  *push,
 		AllowAdmin: *admin,
+		Monitoring: mon,
 	})
 
 	if *addr != "" {
@@ -135,11 +147,32 @@ func instanceURL(flagValue string) (string, error) {
 	if u == "" {
 		return "", errors.New("no Lookyloo instance: pass -url https://lookyloo.example.org or set " + lookyloo.EnvURL)
 	}
-	pu, err := url.Parse(u)
-	if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
-		return "", fmt.Errorf("instance URL %q: want http(s)://host[:port]", u)
+	if err := checkHTTPURL("instance URL", u); err != nil {
+		return "", err
 	}
 	return u, nil
+}
+
+func monitoringURL(flagValue string) (string, error) {
+	u := strings.TrimSpace(flagValue)
+	if u == "" {
+		u = strings.TrimSpace(os.Getenv(monitoring.EnvURL))
+	}
+	if u == "" {
+		return "", nil
+	}
+	if err := checkHTTPURL("monitoring URL", u); err != nil {
+		return "", err
+	}
+	return u, nil
+}
+
+func checkHTTPURL(what, u string) error {
+	pu, err := url.Parse(u)
+	if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+		return fmt.Errorf("%s %q: want http(s)://host[:port]", what, u)
+	}
+	return nil
 }
 
 func printJSON(raw json.RawMessage) {
