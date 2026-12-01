@@ -53,6 +53,17 @@ var ToolLevels = map[string]Level{
 	"lk_admin_remove":        Admin,
 	"lk_admin_rebuild_cache": Admin,
 	"lk_admin_rebuild_all":   Admin,
+
+	"lk_mon_collections":      Read,
+	"lk_mon_monitored":        Read,
+	"lk_mon_expired":          Read,
+	"lk_mon_changes":          Read,
+	"lk_mon_settings":         Read,
+	"lk_mon_monitor_settings": Read,
+	"lk_mon_monitor":          Submit,
+	"lk_mon_update":           Submit,
+	"lk_mon_start":            Submit,
+	"lk_mon_stop":             Submit,
 }
 
 var destructive = map[string]bool{"lk_admin_remove": true}

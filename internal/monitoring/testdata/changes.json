@@ -1,0 +1,1 @@
+{"different": true, "root_url": {"message": "The root URL is identical.", "details": "https://example.org/login"}, "final_url": {"message": "The final URL is different.", "details": ["https://example.org/login", "https://example.org/parked"]}}

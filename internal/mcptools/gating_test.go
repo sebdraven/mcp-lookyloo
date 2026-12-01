@@ -7,6 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sebdraven/mcp-lookyloo/internal/lookyloo"
+	"github.com/sebdraven/mcp-lookyloo/internal/monitoring"
 )
 
 var (
@@ -22,7 +23,11 @@ func registered(opts Options) []string {
 
 // expectedTools is written independently of Options.allows, from SPEC §2.
 func expectedTools(o Options) []string {
+	mon := o.Monitoring != nil
 	if o.ReadOnly {
+		if mon {
+			return slices.Concat(readTools, monReadTools)
+		}
 		return readTools
 	}
 	want := slices.Concat(readTools, submitTools)
@@ -32,6 +37,9 @@ func expectedTools(o Options) []string {
 	if o.AllowAdmin {
 		want = slices.Concat(want, adminTools)
 	}
+	if mon {
+		want = slices.Concat(want, monReadTools, monSubmitTools)
+	}
 	return want
 }
 
@@ -40,7 +48,9 @@ func allOptions() []Options {
 	for _, ro := range []bool{false, true} {
 		for _, push := range []bool{false, true} {
 			for _, admin := range []bool{false, true} {
-				all = append(all, Options{ReadOnly: ro, AllowPush: push, AllowAdmin: admin})
+				for _, mon := range []*monitoring.Client{nil, testMonitoring} {
+					all = append(all, Options{ReadOnly: ro, AllowPush: push, AllowAdmin: admin, Monitoring: mon})
+				}
 			}
 		}
 	}
@@ -56,8 +66,8 @@ func TestGatingExactToolsForEveryFlagCombination(t *testing.T) {
 }
 
 func TestGating_countsTest(t *testing.T) {
-	if n := len(ToolLevels); n != 35 {
-		t.Errorf("%d tools have a level, want 35", n)
+	if n := len(ToolLevels); n != 45 {
+		t.Errorf("%d tools have a level, want 45", n)
 	}
 	counts := []struct {
 		opts Options
@@ -68,6 +78,9 @@ func TestGating_countsTest(t *testing.T) {
 		{Options{AllowAdmin: true}, 32},
 		{Options{AllowPush: true, AllowAdmin: true}, 35},
 		{Options{ReadOnly: true, AllowPush: true, AllowAdmin: true}, 25},
+		{Options{Monitoring: testMonitoring}, 37},
+		{Options{ReadOnly: true, Monitoring: testMonitoring}, 31},
+		{Options{AllowPush: true, AllowAdmin: true, Monitoring: testMonitoring}, 45},
 	}
 	for _, tc := range counts {
 		if n := len(registered(tc.opts)); n != tc.want {
@@ -84,7 +97,7 @@ func TestGating_defaultFlagsTest(t *testing.T) {
 }
 
 func TestGating_readOnlyBeatsEverythingTest(t *testing.T) {
-	for _, tool := range registered(Options{ReadOnly: true, AllowPush: true, AllowAdmin: true}) {
+	for _, tool := range registered(Options{ReadOnly: true, AllowPush: true, AllowAdmin: true, Monitoring: testMonitoring}) {
 		if ToolLevels[tool] != Read {
 			t.Errorf("-read-only registered %s (level %s)", tool, ToolLevels[tool])
 		}
@@ -92,7 +105,7 @@ func TestGating_readOnlyBeatsEverythingTest(t *testing.T) {
 }
 
 func TestGating_everythingTest(t *testing.T) {
-	got := registered(Options{AllowPush: true, AllowAdmin: true})
+	got := registered(Options{AllowPush: true, AllowAdmin: true, Monitoring: testMonitoring})
 	var all []string
 	for name := range ToolLevels {
 		all = append(all, name)
@@ -107,16 +120,21 @@ func TestGating_everythingTest(t *testing.T) {
 
 func TestGatingIsMonotone(t *testing.T) {
 	leq := func(a, b Options) bool {
-		return (a.ReadOnly || !b.ReadOnly) && (!a.AllowPush || b.AllowPush) && (!a.AllowAdmin || b.AllowAdmin)
+		return (a.ReadOnly || !b.ReadOnly) && (!a.AllowPush || b.AllowPush) && (!a.AllowAdmin || b.AllowAdmin) &&
+			(a.Monitoring == nil || b.Monitoring != nil)
 	}
-	for _, a := range allOptions() {
-		for _, b := range allOptions() {
+	all := allOptions()
+	regs := make([][]string, len(all))
+	for i, o := range all {
+		regs[i] = registered(o)
+	}
+	for i, a := range all {
+		for j, b := range all {
 			if !leq(a, b) {
 				continue
 			}
-			ra, rb := registered(a), registered(b)
-			for _, tool := range ra {
-				if !slices.Contains(rb, tool) {
+			for _, tool := range regs[i] {
+				if !slices.Contains(regs[j], tool) {
 					t.Errorf("%s is registered with %+v but not with %+v", tool, a, b)
 				}
 			}
@@ -125,12 +143,12 @@ func TestGatingIsMonotone(t *testing.T) {
 }
 
 func TestGatingAnnotations(t *testing.T) {
-	e := start(t, map[string]reply{}, "", Options{AllowPush: true, AllowAdmin: true})
+	e := start(t, map[string]reply{}, "", Options{AllowPush: true, AllowAdmin: true, Monitoring: testMonitoring})
 	res, err := e.session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 35 {
+	if len(res.Tools) != 45 {
 		t.Fatalf("%d tools listed", len(res.Tools))
 	}
 	for _, tool := range res.Tools {

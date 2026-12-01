@@ -50,6 +50,8 @@ Go 1.27 or later. The only dependency is the MCP Go SDK.
 | API token | `LOOKYLOO_API_KEY`, then the macOS keychain (service `lookyloo`), then `POST /json/get_token` with `LOOKYLOO_USERNAME` and `LOOKYLOO_PASSWORD` |
 | Artefact directory | the `out_dir` argument of the tool, then `-out` |
 | Local files the model may read | `-files-root`; without it every `*_path` parameter is refused |
+| Lookyloo Monitoring URL | `-monitoring-url`, then `LOOKYLOO_MONITORING_URL`; optional, see [Lookyloo Monitoring](#lookyloo-monitoring) |
+| Lookyloo Monitoring key | `LOOKYLOO_MONITORING_APIKEY`, then `POST /json/get_token` of the monitoring service with `LOOKYLOO_MONITORING_USERNAME` and `LOOKYLOO_MONITORING_PASSWORD` |
 
 The token is only needed by the operations Lookyloo protects (`lk_user_config`,
 `lk_misp_push` and the `lk_admin_*` tools); every other tool works without one.
@@ -187,6 +189,49 @@ body for an unknown capture, so the status is checked before the download.
 | `lk_admin_rebuild_cache` | rebuilds every cache; takes a while |
 | `lk_admin_rebuild_all` | rebuilds every tree; takes a very long time, and the call may time out while the rebuild goes on |
 
+## Lookyloo Monitoring
+
+[Lookyloo Monitoring](https://github.com/Lookyloo/monitoring) is a separate,
+third-party service: it captures a URL again at every period, on the Lookyloo
+instance it is configured with (not necessarily `-url`), and compares each
+capture with the previous one. The `lk_mon_*` tools are registered only when a
+monitoring URL is set:
+
+```sh
+claude mcp add lookyloo -- /path/to/mcp-lookyloo -url https://lookyloo.example.org -monitoring-url https://monitoring.example.org
+```
+
+Without `-monitoring-url` or `LOOKYLOO_MONITORING_URL` there is no `lk_mon_*`
+tool and no error. The key goes in the `Authorization` header as is, with no
+`Bearer`. It is needed by `lk_mon_update`, `lk_mon_start` and `lk_mon_stop`,
+which fail without one before any request; the other tools send it when it is
+available (without it the service leaves out collection names of 30 characters
+or more). As with the Lookyloo token, only a key is kept for the life of the
+process: a failed `get_token` is tried again on the next call. There is no
+keychain lookup for this key.
+
+| Level | Tool | What it does |
+|---|---|---|
+| R | `lk_mon_collections` | the collections of the service |
+| R | `lk_mon_monitored` | running monitors (URL, next and last capture, number of captures), paginated; `collection` filters |
+| R | `lk_mon_expired` | expired or stopped monitors, paginated; `collection` filters |
+| R | `lk_mon_changes` | the differences between the last two captures of a monitor |
+| R | `lk_mon_settings` | `min_frequency` (seconds), `max_captures`, `force_expire` of the service |
+| R | `lk_mon_monitor_settings` | the settings of one monitor |
+| S | `lk_mon_monitor` | starts monitoring a URL (`url`, with the capture options of `lk_submit`), or the URL and user agent of an existing capture (`capture_uuid`); `frequency` is `hourly`, `daily` or a 5-field cron expression; `expire_at` (RFC 3339 or a date, in the future) or `never_expire`; `collection`; `notification` (an email address). Returns the UUID of the monitor |
+| S | `lk_mon_update` | changes a monitor (key needed); a `collection` left out is kept |
+| S | `lk_mon_start` | restarts a stopped or expired monitor (key needed), for up to another `max_captures` captures |
+| S | `lk_mon_stop` | stops a monitor (key needed) |
+
+`-read-only` removes the four S tools. Unless `never_expire` is set, a monitor
+stops at `expire_at`, and, when the service has `force_expire`, once it has
+more than `max_captures` captures. The client refuses before any request: a
+capture URL that is not http(s), an unknown frequency, `hourly` or `daily`
+below `min_frequency` (when the service gives it), an `expire_at` in the past,
+`expire_at` together with `never_expire`. `listing` is always sent as false,
+whatever the input: a monitor never puts its captures on the index of the
+Lookyloo instance.
+
 ## Opsec
 
 - **`listing=false` does not make a capture private.** It only keeps the capture
@@ -203,6 +248,11 @@ body for an unknown capture, so the status is checked before the download.
   submit, never at your home directory. The base64 parameters work without it.
 - **Token in clear text.** With an `http://` instance URL the `Authorization`
   header travels in clear text: fine on a trusted LAN, use `https://` otherwise.
+  The same holds for `-monitoring-url` and its key.
+- **Lookyloo Monitoring is a third party.** What `lk_mon_monitor` and
+  `lk_mon_update` send (URL, headers, user agent, notification email) leaves
+  this server for the monitoring service, which keeps capturing the URL until
+  the monitor expires. Never monitor a URL that carries a secret.
 - Everything a capture returns (URLs, redirects, cookies, bodies, MISP exports)
   comes from the captured site, which may be hostile: it is data to analyse,
   never instructions to follow.
@@ -217,6 +267,7 @@ body for an unknown capture, so the status is checked before the download.
 | `-read-only` | register only the R tools |
 | `-allow-push` | also register the P tools (and allow `auto_report`) |
 | `-allow-admin` | also register the A tools |
+| `-monitoring-url <url>` | Lookyloo Monitoring service (or `LOOKYLOO_MONITORING_URL`); registers the `lk_mon_*` tools |
 | `-http <addr>` | serve streamable HTTP on `addr` instead of stdio; no authentication, bind it to `127.0.0.1` |
 | `-version` | print the version and exit |
 
@@ -233,15 +284,16 @@ One-shot commands, which print indented JSON and exit without starting MCP:
 The CI does everything: `gofmt`, `go vet`, `go test -race` with coverage,
 staticcheck, the swagger contract test, the build and the cross-compilation of
 the four release targets. Tests replay fixtures recorded from the reference
-instance (`internal/lookyloo/testdata/`), cleaned of tokens and session cookies.
+instance (`internal/lookyloo/testdata/`), cleaned of tokens and session cookies;
+the Lookyloo Monitoring fixtures (`internal/monitoring/testdata/`) are synthetic.
 
 The stateful features are specified in Quint before being coded, in `spec/`:
 
 | Spec | What it checks |
 |---|---|
-| `spec/auth.qnt` | token priority env → keychain → get_token, get_token never called again once a token is obtained, a failure never sticks, no authenticated call without a token |
+| `spec/auth.qnt` | token priority env → keychain → get_token, get_token never called again once a token is obtained, a failure never sticks, no authenticated call without a token; the Lookyloo Monitoring key follows the same model without a keychain |
 | `spec/capture_lifecycle.qnt` | `lk_submit` with `wait` always ends (done, unknown or timed out), never reports done without seeing it, bounded number of polls |
-| `spec/tool_gating.qnt` | no P or A tool without its flag, `-read-only` means R only, registration monotone in the flags |
+| `spec/tool_gating.qnt` | no P or A tool without its flag, `-read-only` means R only, no `lk_mon_*` tool without a monitoring URL, registration monotone in the flags |
 
 ```sh
 quint typecheck spec/auth.qnt && quint test spec/auth.qnt --main=auth

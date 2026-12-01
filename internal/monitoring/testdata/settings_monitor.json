@@ -1,0 +1,1 @@
+"{\"capture_settings\":{\"url\":\"https://example.org/login\",\"browser\":\"chromium\",\"java_script_enabled\":true,\"listing\":false},\"frequency\":\"hourly\",\"never_expire\":false,\"expire_at\":1798761600.0,\"collection\":\"brand-watch\",\"notification\":{\"email\":\"analyst@example.org\"}}"
