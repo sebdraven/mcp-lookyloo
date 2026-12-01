@@ -1,5 +1,7 @@
 // Token resolution for the Lookyloo client (SPEC §3, §5.3).
 // Only a token is cached; a failed resolution is retried in full on the next call.
+// The Lookyloo Monitoring client (SPEC §3.1) resolves its key with this same model, without a keychain:
+// keychainSet is false, env is LOOKYLOO_MONITORING_APIKEY, get_token uses LOOKYLOO_MONITORING_USERNAME / _PASSWORD.
 module auth {
   type Source = Env | Keychain | GetToken | NoSource
   type Mode = Required | Optional
@@ -167,6 +169,28 @@ module auth {
       .then(all {
         assert(getTokenCalls == 2),
         assert(attempts[2].cached and attempts[2].header),
+        assert(allInvariants),
+        call(Optional, true),
+      })
+
+  run monitoringResolverTest =
+    setup(false, false, true)
+      .then(call(Required, false))
+      .then(all {
+        assert(token == NoSource),
+        assert(not(attempts[0].sent)),
+        assert(getTokenCalls == 1),
+        call(Optional, true),
+      })
+      .then(all {
+        assert(token == GetToken),
+        assert(getTokenCalls == 2),
+        assert(keychainCallsWithToken == 0),
+        call(Required, false),
+      })
+      .then(all {
+        assert(attempts[2].cached and attempts[2].header),
+        assert(getTokenCalls == 2),
         assert(allInvariants),
         call(Optional, true),
       })
