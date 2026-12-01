@@ -9,6 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sebdraven/mcp-lookyloo/internal/lookyloo"
+	"github.com/sebdraven/mcp-lookyloo/internal/monitoring"
 )
 
 const (
@@ -22,6 +23,7 @@ type Options struct {
 	ReadOnly   bool
 	AllowPush  bool
 	AllowAdmin bool
+	Monitoring *monitoring.Client
 }
 
 type registry struct {
@@ -40,6 +42,9 @@ func Register(s *mcp.Server, c *lookyloo.Client, opts Options) []string {
 	r.submitTools(s)
 	r.pushTools(s)
 	r.adminTools(s)
+	if opts.Monitoring != nil {
+		r.monitoringTools(s)
+	}
 	return r.names
 }
 
@@ -92,9 +97,9 @@ func checkPage(limit, offset int) (int, error) {
 	return limit, nil
 }
 
-func paginate(all []string, limit, offset int) ([]string, page) {
+func paginate[T any](all []T, limit, offset int) ([]T, page) {
 	p := page{Total: len(all), Offset: offset}
-	items := []string{}
+	items := []T{}
 	if offset < len(all) {
 		end := min(offset+limit, len(all))
 		items = append(items, all[offset:end]...)

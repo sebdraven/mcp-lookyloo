@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sebdraven/mcp-lookyloo/internal/lookyloo"
+	"github.com/sebdraven/mcp-lookyloo/internal/monitoring"
 )
 
 const swaggerPath = "../../api/lookyloo-swagger-1.27.0.json"
@@ -191,7 +192,7 @@ func TestContractOnlyGetTokenIsExcluded(t *testing.T) {
 	if !slices.Equal(slices.Sorted(slices.Values(got)), want) {
 		t.Errorf("excluded = %v, want exactly %v (SPEC §2.8)", got, want)
 	}
-	for _, tool := range registered(Options{AllowPush: true, AllowAdmin: true}) {
+	for _, tool := range registered(Options{AllowPush: true, AllowAdmin: true, Monitoring: testMonitoring}) {
 		if strings.Contains(tool, "token") {
 			t.Errorf("%s exposes get_token", tool)
 		}
@@ -207,7 +208,7 @@ func TestContractToolsMatchTheLevels(t *testing.T) {
 		mapped[m.tool] = true
 	}
 	for tool := range ToolLevels {
-		if !mapped[tool] {
+		if !mapped[tool] && !strings.HasPrefix(tool, "lk_mon_") {
 			t.Errorf("%s covers no operation of the swagger", tool)
 		}
 	}
@@ -319,5 +320,126 @@ func TestContractEveryMappedOperationIsReallyCalled(t *testing.T) {
 			}
 			t.Errorf("%s never sent %s; it sent %v", m.tool, m.key, calls)
 		})
+	}
+}
+
+// monitoringContract lists the API routes of Lookyloo Monitoring (website/web/__init__.py of Lookyloo/monitoring, commit 257cdb4), which has no versioned swagger.
+var monitoringContract = []struct {
+	key  string
+	tool string
+	args map[string]any
+	auth bool
+}{
+	{"GET /json/collections", "lk_mon_collections", map[string]any{}, false},
+	{"GET /json/monitored", "lk_mon_monitored", map[string]any{}, false},
+	{"GET /json/monitored/{collection}", "lk_mon_monitored", map[string]any{"collection": "brand-watch"}, false},
+	{"GET /json/expired", "lk_mon_expired", map[string]any{}, false},
+	{"GET /json/expired/{collection}", "lk_mon_expired", map[string]any{"collection": "brand-watch"}, false},
+	{"GET /json/changes/{monitor_uuid}", "lk_mon_changes", map[string]any{"monitor_uuid": monitorUUID}, false},
+	{"GET /json/settings", "lk_mon_settings", map[string]any{}, false},
+	{"GET /settings_monitor/{monitor_uuid}", "lk_mon_monitor_settings", map[string]any{"monitor_uuid": monitorUUID}, false},
+	{"POST /monitor", "lk_mon_monitor", map[string]any{"url": "https://example.org/", "frequency": "daily"}, false},
+	{"POST /update_monitor/{monitor_uuid}", "lk_mon_update", map[string]any{"monitor_uuid": monitorUUID, "frequency": "daily"}, true},
+	{"POST /start_monitor/{monitor_uuid}", "lk_mon_start", map[string]any{"monitor_uuid": monitorUUID}, true},
+	{"POST /stop_monitor/{monitor_uuid}", "lk_mon_stop", map[string]any{"monitor_uuid": monitorUUID}, true},
+}
+
+// get_token stays out for the reason of SPEC §2.8; redis_up is a health check.
+var monitoringExcluded = []string{"GET /json/get_token", "POST /json/get_token", "GET /redis_up"}
+
+func TestContractMonitoringToolsCoverTheRoutes(t *testing.T) {
+	mapped := map[string]bool{}
+	for _, m := range monitoringContract {
+		if !strings.HasPrefix(m.tool, "lk_mon_") {
+			t.Errorf("%s maps to %s, outside the lk_mon_ prefix", m.key, m.tool)
+		}
+		if _, ok := ToolLevels[m.tool]; !ok {
+			t.Errorf("%s maps to %s, which has no level", m.key, m.tool)
+		}
+		if slices.Contains(monitoringExcluded, m.key) {
+			t.Errorf("%s is both mapped and excluded", m.key)
+		}
+		mapped[m.tool] = true
+	}
+	for tool := range ToolLevels {
+		if strings.HasPrefix(tool, "lk_mon_") && !mapped[tool] {
+			t.Errorf("%s covers no route of Lookyloo Monitoring", tool)
+		}
+	}
+	if len(mapped) != 10 {
+		t.Errorf("%d tools cover Lookyloo Monitoring, SPEC §2.10 counts 10", len(mapped))
+	}
+}
+
+// monAnything answers every Lookyloo Monitoring route with a body the client accepts.
+func monAnything(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	switch {
+	case p == "/monitor", strings.HasPrefix(p, "/update_monitor/"):
+		fmt.Fprint(w, monitorUUID)
+	case strings.HasPrefix(p, "/start_monitor/"), strings.HasPrefix(p, "/stop_monitor/"):
+		fmt.Fprint(w, "true")
+	case strings.HasPrefix(p, "/settings_monitor/"):
+		fmt.Fprintf(w, "%q", `{"frequency": "daily", "collection": "brand-watch"}`)
+	case p == "/json/settings":
+		fmt.Fprint(w, `{"min_frequency": 30, "max_captures": 10, "force_expire": true}`)
+	case p == "/json/collections", strings.HasPrefix(p, "/json/monitored"), strings.HasPrefix(p, "/json/expired"):
+		fmt.Fprint(w, `[]`)
+	default:
+		fmt.Fprint(w, `{"different": false}`)
+	}
+}
+
+func TestContractMonitoringRoutesAreReallyCalled(t *testing.T) {
+	for _, m := range monitoringContract {
+		t.Run(m.key, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls = append(calls, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				monAnything(w, r)
+			}))
+			defer srv.Close()
+
+			mon := monitoring.New(srv.URL, monitoring.WithTokenSource(monitoring.StaticToken("KEY")))
+			s := mcp.NewServer(&mcp.Implementation{Name: "lookyloo", Version: "test"}, nil)
+			Register(s, lookyloo.New("http://127.0.0.1:1"), Options{Monitoring: mon})
+			res, err := connect(t, s).CallTool(t.Context(), &mcp.CallToolParams{Name: m.tool, Arguments: m.args})
+			if err != nil {
+				t.Fatalf("%s: %v", m.tool, err)
+			}
+			if res.IsError {
+				t.Fatalf("%s: %s", m.tool, text(res))
+			}
+			method, path, _ := strings.Cut(m.key, " ")
+			re := templateRe(path)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, call := range calls {
+				cm, cp, _ := strings.Cut(call, " ")
+				if cm == method && re.MatchString(cp) {
+					return
+				}
+			}
+			t.Errorf("%s never sent %s; it sent %v", m.tool, m.key, calls)
+		})
+	}
+}
+
+func TestContractMonitoringEffectsNeedAKey(t *testing.T) {
+	for _, m := range monitoringContract {
+		if !m.auth {
+			continue
+		}
+		e, mf := startMon(t, map[string]reply{}, map[string]reply{}, "", Options{})
+		res := e.call(t, m.tool, m.args)
+		if !res.IsError || !strings.Contains(text(res), monitoring.EnvAPIKey) {
+			t.Errorf("%s without a monitoring key: %s", m.key, text(res))
+		}
+		if n := len(mf.requests()); n != 0 {
+			t.Errorf("%s reached HTTP without a monitoring key", m.key)
+		}
 	}
 }
