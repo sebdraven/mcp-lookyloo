@@ -127,6 +127,44 @@ Points imposés :
 
 Chaque tool porte ses `ToolAnnotations` : `readOnlyHint=true` pour R ; `destructiveHint=true` pour `lk_admin_remove` ; `openWorldHint=true` pour S et P. Un test CI vérifie que les 35 tools sont enregistrés avec les bons flags et qu'aucun tool P/A n'est enregistré sans son flag.
 
+### 2.10 Lookyloo Monitoring (préfixe `lk_mon_`)
+
+[Lookyloo Monitoring](https://github.com/Lookyloo/monitoring) est un **service tiers distinct** de l'instance Lookyloo : autre URL, autre clé. Il relance une capture à chaque période sur l'instance Lookyloo **qu'il est configuré pour utiliser** (pas forcément `-url`) et compare chaque capture à la précédente. Les 10 tools `lk_mon_*` ne sont enregistrés **que si une URL de monitoring est configurée** (§3.1) ; sans elle, aucun tool `lk_mon_*` et aucune erreur.
+
+Pas de swagger versionné : la source de vérité est le code upstream lu pour cette feature — `website/web/__init__.py` et `webmonitoring/webmonitoring.py` de `Lookyloo/monitoring` (commit `257cdb4`), `pylookyloomonitoring/api.py` de `Lookyloo/PyLookylooMonitoring` (commit `75a75d5`), `src/lookyloo_models/models.py` de `Lookyloo/lookyloo-models` (commit `f79459f`). Un test de contrat dédié (`TestContractMonitoring*`) fige la correspondance route ↔ tool.
+
+| Tool | Niveau | Route(s) | Paramètres |
+|---|---|---|---|
+| `lk_mon_collections` | R | `GET /json/collections` | — |
+| `lk_mon_monitored` | R | `GET /json/monitored`, `GET /json/monitored/{collection}` | `collection`, `limit`, `offset` |
+| `lk_mon_expired` | R | `GET /json/expired`, `GET /json/expired/{collection}` | `collection`, `limit`, `offset` |
+| `lk_mon_changes` | R | `GET /json/changes/{monitor_uuid}` | `monitor_uuid`* |
+| `lk_mon_settings` | R | `GET /json/settings` | — |
+| `lk_mon_monitor_settings` | R | `GET /settings_monitor/{monitor_uuid}` | `monitor_uuid`* |
+| `lk_mon_monitor` | S | `POST /monitor` | `url` **ou** `capture_uuid` (exactement un) ; `user_agent`, `browser_name`, `device_name`, `referer`, `headers`, `java_script_enabled`, `allow_tracking` ; `frequency`* ; `expire_at` **ou** `never_expire` ; `collection` ; `notification` (email) |
+| `lk_mon_update` | S | `POST /update_monitor/{monitor_uuid}` (clé requise) | `monitor_uuid`* ; mêmes champs, tous optionnels ; les options de capture exigent `url` |
+| `lk_mon_start` | S | `POST /start_monitor/{monitor_uuid}` (clé requise) | `monitor_uuid`* |
+| `lk_mon_stop` | S | `POST /stop_monitor/{monitor_uuid}` (clé requise) | `monitor_uuid`* |
+
+Exclus : `GET`/`POST /json/get_token` (même raison qu'au §2.8) et `GET /redis_up` (sonde de santé).
+
+Formats, tels que lus dans le code upstream :
+- `POST /monitor` et `POST /update_monitor/…` : corps JSON `MonitorCaptureSettings` (`capture_settings`, `frequency`, `expire_at`, `never_expire`, `collection`, `notification{email}`), lu par `request.get_json(force=True)` ; le client envoie `Content-Type: application/json` et omet les champs vides. Réponse : l'UUID du monitor en texte brut (le client accepte aussi un UUID entre guillemets JSON). Un monitor existant aux mêmes `capture_settings` est renvoyé au lieu d'en créer un.
+- `capture_settings` : `url`, `user_agent`, `browser` (le paramètre MCP `browser_name` y est envoyé), `device_name`, `referer`, `headers` (objet nom → valeur), `java_script_enabled`, `allow_tracking`. `listing` est toujours envoyé à `false`, quelle que soit l'entrée, et n'est pas exposé en paramètre MCP : un monitor ne met jamais ses captures sur l'index de l'instance Lookyloo.
+- `next_capture` / `last_capture` de `json/monitored` et `json/expired` sont recopiés tels quels (date HTTP texte ou timestamp numérique).
+- `frequency` : `hourly`, `daily` ou une expression cron à 5 champs (`cron_converter`). `expire_at` : timestamp Unix (`float`). `never_expire` : booléen.
+- `GET /settings_monitor/…` renvoie le JSON des réglages **encodé dans une chaîne JSON** : le client décode deux fois.
+- Erreurs : `{"error": …}` (`json/changes`, `get_token`) ou `{"message": …}` (`start/stop_monitor`, `abort` flask-restx), souvent en HTTP 200 ; un UUID inconnu donne HTTP 500 sur `settings_monitor` et `update_monitor`.
+
+Validation côté client, avant tout appel :
+- `url` http(s) obligatoire dans les réglages de capture (y compris celle recopiée de `capture_uuid` via `lk_capture_info`) ;
+- `frequency` dans le format ci-dessus ; `hourly`/`daily` comparés à `min_frequency` de `GET /json/settings` quand l'instance répond (le serveur ramène lui-même un cron trop serré à `min_frequency`) ;
+- `expire_at` dans le futur ; `expire_at` et `never_expire` exclusifs ; `notification` une adresse email nue ; `collection` sans `/`.
+
+Expiration : sauf `never_expire`, un monitor s'arrête à `expire_at` et, si l'instance a `force_expire`, dès qu'il dépasse `max_captures` captures (`GET /json/settings`) ; `lk_mon_start` lui en accorde `max_captures` de plus. `lk_mon_update` sans `collection` relit les réglages et renvoie la collection courante, que le serveur effacerait sinon.
+
+`-read-only` retire les 4 tools S ; `-allow-push` et `-allow-admin` ne changent rien aux `lk_mon_*`.
+
 ---
 
 ## 3. Configuration et authentification
@@ -141,6 +179,17 @@ Chaque tool porte ses `ToolAnnotations` : `readOnlyHint=true` pour R ; `destruct
 - Le token n'est requis que pour les opérations marquées `security: apikey` (`get_user_config`, `misp_push`, admin). Les tools R/S fonctionnent sans token. Un tool authentifié sans token renvoie une erreur explicite qui liste les trois sources.
 - Le token et le mot de passe ne sont jamais loggés, y compris en mode debug.
 
+### 3.1 Lookyloo Monitoring
+
+| Élément | Source (par ordre de priorité) |
+|---|---|
+| URL du service | flag `-monitoring-url`, puis `LOOKYLOO_MONITORING_URL` ; validée comme `-url` (`http(s)://host[:port]`). Absente : aucun tool `lk_mon_*`, pas d'erreur |
+| Clé API | `LOOKYLOO_MONITORING_APIKEY`, puis `POST /json/get_token` (clé `authkey`) avec `LOOKYLOO_MONITORING_USERNAME` / `LOOKYLOO_MONITORING_PASSWORD`. Pas de trousseau |
+
+- Header `Authorization: <clé brute>`, sans `Bearer`.
+- Même modèle de résolution que §5.3 sans trousseau : seul un succès est mis en cache, un échec est retenté à l'appel suivant (`spec/auth.qnt`, run `monitoringResolverTest`).
+- Clé requise pour `lk_mon_update`, `lk_mon_start`, `lk_mon_stop` : sans clé, erreur explicite et aucun appel HTTP. Pour les autres tools, elle est envoyée si disponible (sans clé, `json/collections` cache les noms de 30 caractères ou plus).
+
 ---
 
 ## 4. Architecture
@@ -152,6 +201,8 @@ mcp-lookyloo/
 ├── internal/
 │   ├── lookyloo/          client HTTP, un fichier par groupe (capture.go, search.go, artefacts.go, submit.go, push.go, admin.go, auth.go)
 │   │   └── testdata/      fixtures enregistrées depuis l'instance de développement
+│   ├── monitoring/        client Lookyloo Monitoring (client.go, auth.go, monitor.go)
+│   │   └── testdata/      fixtures synthétiques, aucune donnée réelle
 │   └── mcptools/          enregistrement des tools, gating par niveau
 ├── spec/                  specs Quint (.qnt), une par feature à état
 ├── .github/workflows/     ci.yml, release.yml, zizmor.yml
@@ -168,7 +219,7 @@ mcp-lookyloo/
   - `-submit <url>` (+ `-wait`) → UUID et état
   - `-info <uuid>`
   - `-url-info <url>`
-- Flags de gating : `-read-only` (retire S), `-allow-push` (ajoute P), `-allow-admin` (ajoute A).
+- Flags de gating : `-read-only` (retire S), `-allow-push` (ajoute P), `-allow-admin` (ajoute A), `-monitoring-url` (ajoute les `lk_mon_*`, §2.10).
 
 ---
 
@@ -195,6 +246,8 @@ Invariants :
 - Aucun tool de niveau A n'est enregistré si `allow_admin = false`.
 - `read_only = true` ⇒ seuls les tools R sont enregistrés, quels que soient les autres flags.
 - L'ensemble des tools enregistrés est monotone en fonction des flags.
+- Aucun tool `lk_mon_*` n'est enregistré sans URL de monitoring.
+- `read_only = true` ⇒ aucun tool `lk_mon_*` d'effet (`lk_mon_monitor`, `lk_mon_update`, `lk_mon_start`, `lk_mon_stop`).
 
 ### 5.3 `spec/auth.qnt` — résolution du token
 
